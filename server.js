@@ -20,9 +20,14 @@ const MAX_ROOMS = 300;
 const LOAD_TIMEOUT_MS = 45000;   // أقصى انتظار لتحميل الكل
 const COUNTDOWN_MS = 3000;       // 3 - 2 - 1
 const DNF_AFTER_FIRST_MS = 120000; // بعد أول واحد يخلّص: الباقي عندهم دقيقتين
-const RACE_BOTS = 6;             // عدد بوتات السباق (ثابت)
+const RACE_BOTS = 14;            // عدد بوتات السباق (ثابت) — اللعبة بتستعمل رقمها الخاص
 const RACE_LANES = 3;
 const ROOM_ID_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+// مفتاح المطوّر: بيسمح بـ ID مميز (حروف). بيتحط كمتغيّر بيئة DEV_KEY على الاستضافة. إذا فاضي = ما في IDs مميزة.
+const DEV_KEY = process.env.DEV_KEY || '';
+const UID_NUM = /^\d{9}$/;
+const UID_CUSTOM = /^[A-Za-z0-9_]{3,16}$/;
+const MAX_AVATAR_B64 = 60000;
 
 // ───────────────────────── WebSocket بسيط (RFC 6455) ─────────────────────────
 
@@ -174,8 +179,37 @@ function newRoomId() {
   return null;
 }
 
+function uidInUse(uid, except) {
+  for (const c of clients.values()) if (c !== except && c.uid === uid) return true;
+  return false;
+}
+
+function randomUid() {
+  for (;;) {
+    const id = String(crypto.randomInt(100000000, 1000000000));
+    if (!uidInUse(id, null)) return id;
+  }
+}
+
+function sanitizeStats(s) {
+  s = s && typeof s === 'object' ? s : {};
+  const f = (v) => Math.floor(num(v, 0, 1e12, 0));
+  return { games: f(s.games), overtakes: f(s.overtakes), races: f(s.races), wins: f(s.wins), coins: f(s.coins) };
+}
+
 function playerView(c, room) {
-  return { id: c.id, name: c.name, car: c.car, paint: c.paint, ready: c.ready, host: room.host === c.id };
+  return {
+    id: c.id, name: c.name, car: c.car, paint: c.paint, ready: c.ready, host: room.host === c.id,
+    uid: c.uid, level: c.level, av: c.av,
+  };
+}
+
+function profileView(c) {
+  return { id: c.id, uid: c.uid, name: c.name, level: c.level, av: c.av, ...c.stats };
+}
+
+function findClient(id) {
+  return clients.get(Number(id));
 }
 
 function roomView(r) {
@@ -332,13 +366,72 @@ function handle(c, msg) {
       c.name = clean(msg.name, 20) || `Player${c.id}`;
       c.car = clean(msg.car, 40);
       c.paint = Math.floor(num(msg.paint, 0, 20, 0));
+      c.level = Math.floor(num(msg.level, 1, 999, 1));
+      c.stats = sanitizeStats(msg.stats);
+      // الـ ID: رقمي (9 خانات) لأي لاعب، أو مميز (فيه حروف) بس مع مفتاح المطوّر. ما بيتكرر بين المتصلين.
+      let uid = clean(msg.uid, 16);
+      let changed = false;
+      if (UID_NUM.test(uid)) {
+        if (uidInUse(uid, c)) { uid = randomUid(); changed = true; }
+      } else if (UID_CUSTOM.test(uid) && /[A-Za-z]/.test(uid) && DEV_KEY && msg.key === DEV_KEY) {
+        if (uidInUse(uid, c)) { uid = randomUid(); changed = true; }
+      } else {
+        uid = randomUid();
+        changed = true;
+      }
+      c.uid = uid;
       c.hello = true;
-      c.send({ t: 'welcome', id: c.id, bots: RACE_BOTS });
+      c.send({ t: 'welcome', id: c.id, uid, changed, bots: RACE_BOTS });
       c.send({ t: 'rooms', rooms: [...rooms.values()].map(roomSummary) });
       return;
     }
     case 'ping':
       return c.send({ t: 'pong', ts: msg.ts });
+    case 'profile': {
+      if (!c.hello) return;
+      c.name = clean(msg.name, 20) || c.name;
+      c.level = Math.floor(num(msg.level, 1, 999, c.level));
+      c.stats = sanitizeStats(msg.stats);
+      if (c.room) broadcastRoom(c.room);
+      return;
+    }
+    case 'avatar_set': {
+      if (!c.hello) return;
+      const now = Date.now();
+      if (now - (c.avatarAt || 0) < 3000) return;
+      c.avatarAt = now;
+      const data = String(msg.data == null ? '' : msg.data);
+      if (data.length > MAX_AVATAR_B64 || !/^[A-Za-z0-9+/=]*$/.test(data)) {
+        return c.send({ t: 'error', code: 'bad_avatar', msg: 'الصورة غير صالحة' });
+      }
+      c.avatar = data;
+      c.av = data ? crypto.createHash('md5').update(data).digest('hex').slice(0, 8) : '';
+      c.send({ t: 'avatar_ok', av: c.av });
+      if (c.room) broadcastRoom(c.room);
+      return;
+    }
+    case 'get_avatar': {
+      const t = findClient(msg.p);
+      if (!t || !c.room || t.room !== c.room) return;
+      return c.send({ t: 'avatar', p: t.id, av: t.av, data: t.avatar });
+    }
+    case 'get_profile': {
+      const t = findClient(msg.p);
+      if (!t || !c.room || t.room !== c.room) return;
+      return c.send({ t: 'profile', p: t.id, profile: profileView(t) });
+    }
+    case 'set_id': {
+      // تغيير الـ ID لمطوّر اللعبة فقط (مفتاح DEV_KEY)
+      if (!c.hello) return;
+      const id = clean(msg.id, 16);
+      if (!DEV_KEY || msg.key !== DEV_KEY) return c.send({ t: 'id_result', ok: false, code: 'bad_key' });
+      if (!UID_CUSTOM.test(id) || !/[A-Za-z]/.test(id)) return c.send({ t: 'id_result', ok: false, code: 'bad_id' });
+      if (uidInUse(id, c)) return c.send({ t: 'id_result', ok: false, code: 'taken' });
+      c.uid = id;
+      c.send({ t: 'id_result', ok: true, id });
+      if (c.room) broadcastRoom(c.room);
+      return;
+    }
     case 'rooms':
       return c.send({ t: 'rooms', rooms: [...rooms.values()].map(roomSummary) });
     case 'search': {
@@ -475,6 +568,11 @@ server.on('upgrade', (req, socket) => {
   c.loaded = false;
   c.finished = false;
   c.inRace = false;
+  c.uid = '';
+  c.level = 1;
+  c.stats = sanitizeStats({});
+  c.avatar = '';
+  c.av = '';
   clients.set(c.id, c);
   conn.onmessage = (text) => {
     let msg;
